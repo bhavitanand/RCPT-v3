@@ -18,9 +18,11 @@ const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '50kb' }));
 
-// CORS: comma-separated ALLOWED_ORIGINS; open only when unset (local development)
+// CORS: comma-separated ALLOWED_ORIGINS. When unset: open in local development, closed in production.
 const origins = (process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
-app.use(cors({ origin: origins.length ? origins : true }));
+const production = process.env.NODE_ENV === 'production';
+if (production && !origins.length) console.warn('ALLOWED_ORIGINS is not set: browsers on other origins will be refused.');
+app.use(cors({ origin: origins.length ? origins : !production }));
 app.use('/api', rateLimit({ windowMs: 60 * 1000, limit: 60, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many requests. Please wait a minute.' } }));
 const aiLimiter = rateLimit({ windowMs: 60 * 1000, limit: 12, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many AI requests. Please wait a minute.' } });
 
@@ -45,7 +47,8 @@ function recall(id) {
 const wrap = fn => (req, res) => fn(req, res).catch(err => {
   const status = err.status && err.status >= 400 && err.status < 600 ? err.status : 500;
   if (status >= 500) console.error(err.message);
-  res.status(status).json({ error: err.message || 'Something went wrong.' });
+  // Only errors we raised on purpose (they carry a status) have messages meant for the caller.
+  res.status(status).json({ error: (err.status && err.message) || 'Something went wrong.' });
 });
 
 app.get('/', (_req, res) => res.send('RCPT v3 API is running'));
@@ -87,8 +90,11 @@ app.get('/api/analyze', wrap(async (req, res) => {
   res.json({ id: remember(analysis), ...analysis });
 }));
 
+// One scan calls the data provider once per network, so it gets its own, tighter limit
+const scanLimiter = rateLimit({ windowMs: 60 * 1000, limit: 6, standardHeaders: true, legacyHeaders: false, message: { error: 'Network scans are limited to a few per minute.' } });
+
 // Which EVM networks has this address been active on? (bridging across chains is a laundering step)
-app.get('/api/scan', wrap(async (req, res) => {
+app.get('/api/scan', scanLimiter, wrap(async (req, res) => {
   const address = String(req.query.address || '').trim();
   const evmChains = Object.values(CHAINS).filter(c => c.family === 'evm');
   if (!detectChains(address).some(id => CHAINS[id].family === 'evm')) return res.status(400).json({ error: 'Cross-network scan needs an EVM (0x…) address.' });
